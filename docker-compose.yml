@@ -1,0 +1,61 @@
+version: '3.9'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: netsniff-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: netsniff
+      POSTGRES_USER: netsniff
+      POSTGRES_PASSWORD: netsniff
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U netsniff"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: netsniff-backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://netsniff:netsniff@postgres:5432/netsniff?sslmode=disable
+      PORT: 8080
+      TARGET_IPS: "192.168.1.100,10.0.0.50"
+      NET_INTERFACE: "eth0"
+      SNIFF_ENABLED: "false"   # Set to "true" + uncomment cap_add for real pcap
+      SNIFF_MODE: "${SNIFF_MODE:-passive}"   # passive | mitm — injected by up.sh
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # For real packet sniffing, uncomment:
+    # cap_add:
+    #   - NET_ADMIN
+    #   - NET_RAW
+    # network_mode: host
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ""
+    container_name: netsniff-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
