@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { fetchCaptures, fetchAutocomplete, fetchProtocols, exportCSVUrl } from '../lib/api'
+import { fetchCaptures, fetchAutocomplete, fetchProtocols, exportCSVUrl, fetchKeylogInfo, keylogDownloadUrl } from '../lib/api'
 import { useWebSocket } from '../hooks/useWebSocket'
-import type { TrafficCapture, TrafficStats, SearchParams, CaptureTag } from '../lib/types'
+import type { TrafficCapture, TrafficStats, SearchParams, CaptureTag, KeylogInfo } from '../lib/types'
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -105,6 +105,145 @@ function CaptureRow({ cap, onClick, isNew, isSelected }: {
 }
 
 // ─── Mode selector ───────────────────────────────────────────────────────────
+
+// ─── KeylogPanel ─────────────────────────────────────────────────────────────
+// Shows TLS key log file status and lets the user download it for Wireshark.
+//
+// ⚠ WHAT IS BEING "TRACKED" HERE?
+//   Nothing about the user. The keylog file contains TLS pre-master secrets
+//   written by NetSniff's own demo HTTP client (a synthetic goroutine that
+//   makes outbound HTTPS requests so developers have real key material to
+//   practise with). No user keystrokes, clipboard, or browser data are involved.
+//   SSLKEYLOGFILE is a standard NSS/Go mechanism — you opt in deliberately by
+//   running this tool.
+function KeylogPanel({ onClose }: { onClose: () => void }) {
+  const [info, setInfo]     = useState<KeylogInfo | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    setLoading(true)
+    fetchKeylogInfo()
+      .then(setInfo)
+      .catch(() => setInfo(null))
+      .finally(() => setLoading(false))
+    const t = setInterval(() => {
+      fetchKeylogInfo().then(setInfo).catch(() => {})
+    }, 5000)
+    return () => clearInterval(t)
+  }, [])
+
+  function copyPath() {
+    const p = info?.host_path ?? './frontend/tmp/sslkeylog.log'
+    navigator.clipboard.writeText(p).then(() => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    })
+  }
+
+  function fmtSize(b: number) {
+    if (b < 1024) return `${b} B`
+    return `${(b / 1024).toFixed(1)} KB`
+  }
+
+  return (
+    <div className="keylog-overlay" onClick={onClose}>
+      <div className="keylog-panel" onClick={e => e.stopPropagation()}>
+
+        {/* ── Warning banner ─────────────────────────────────────── */}
+        <div className="keylog-warning-banner">
+          <span className="keylog-warn-icon">⚠</span>
+          <div>
+            <div className="keylog-warn-title">WHAT THIS FILE TRACKS — READ FIRST</div>
+            <div className="keylog-warn-body">
+              This file records TLS pre-master secrets from <strong>NetSniff's own demo HTTP client</strong> —
+              a synthetic goroutine that makes outbound HTTPS requests so you have real key material
+              to practise Wireshark decryption with.
+              <br /><br />
+              <strong>It does NOT capture your keystrokes, browser traffic, clipboard, or any user input.</strong>{' '}
+              SSLKEYLOGFILE is an opt-in developer debugging mechanism built into Go's TLS stack.
+              You are only here because you deliberately ran NetSniff.
+            </div>
+          </div>
+        </div>
+
+        {/* ── Header ─────────────────────────────────────────────── */}
+        <div className="keylog-header">
+          <span className="keylog-title mono">🔑 TLS KEY LOG</span>
+          <button className="keylog-close" onClick={onClose}>✕</button>
+        </div>
+
+        {/* ── File status ────────────────────────────────────────── */}
+        {loading ? (
+          <div className="keylog-status mono">Checking file…</div>
+        ) : !info ? (
+          <div className="keylog-status mono" style={{ color: '#f87171' }}>Could not reach backend</div>
+        ) : (
+          <div className="keylog-body">
+
+            <div className="keylog-row">
+              <span className="keylog-label mono">STATUS</span>
+              <span className="keylog-value" style={{ color: info.exists ? '#4ade80' : '#facc15' }}>
+                {info.exists ? '● ACTIVE — keys are being written' : '○ File not yet created'}
+              </span>
+            </div>
+
+            <div className="keylog-row">
+              <span className="keylog-label mono">HOST PATH</span>
+              <span className="keylog-value mono kl-path">{info.host_path}</span>
+              <button className="kl-copy-btn mono" onClick={copyPath}>{copied ? '✓ copied' : 'copy'}</button>
+            </div>
+
+            <div className="keylog-row">
+              <span className="keylog-label mono">SIZE</span>
+              <span className="keylog-value mono">{fmtSize(info.size_bytes)}</span>
+            </div>
+
+            <div className="keylog-row">
+              <span className="keylog-label mono">ENTRIES</span>
+              <span className="keylog-value mono">{info.line_count} lines</span>
+            </div>
+
+            {info.modified_at && (
+              <div className="keylog-row">
+                <span className="keylog-label mono">LAST WRITE</span>
+                <span className="keylog-value mono">{new Date(info.modified_at).toLocaleTimeString()}</span>
+              </div>
+            )}
+
+            {/* ── Actions ── */}
+            <div className="keylog-actions">
+              <a className="kl-btn kl-btn-download" href={keylogDownloadUrl()} download="sslkeylog.log">
+                ↓ Download for Wireshark
+              </a>
+            </div>
+
+            {/* ── Instructions ── */}
+            <div className="keylog-instructions">
+              <div className="kl-inst-title mono">HOW TO USE IN WIRESHARK</div>
+              <ol className="kl-steps">
+                <li>Download the file above (or open <code className="kl-code">./frontend/tmp/sslkeylog.log</code> directly)</li>
+                <li>In Wireshark: <code className="kl-code">Edit → Preferences → Protocols → TLS</code></li>
+                <li>Set <em>Pre-Master-Secret log filename</em> to the downloaded file</li>
+                <li>Reload the capture — HTTPS traffic will now show decrypted HTTP</li>
+              </ol>
+              <div className="kl-inst-title mono" style={{ marginTop: 12 }}>HOW TO USE IN YOUR OWN GO CLIENT</div>
+              <pre className="kl-code-block">{`keyLogFile, _ := os.OpenFile("./sslkeylog.log",
+    os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+
+transport := &http.Transport{
+    TLSClientConfig: &tls.Config{
+        KeyLogWriter: keyLogFile, // writes CLIENT_RANDOM lines
+    },
+}
+client := &http.Client{Transport: transport}`}</pre>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
 
 function ModeSelector({ mode, onChange }: { mode: CaptureMode; onChange: (m: CaptureMode) => void }) {
   return (
@@ -330,6 +469,7 @@ export default function App() {
   const [wsStats, setWsStats]         = useState<TrafficStats | null>(null)
   const [captureState, setCaptureState] = useState<CaptureState>('running')
   const [captureMode, setCaptureMode]   = useState<CaptureMode>('passive')
+  const [showKeylog, setShowKeylog]     = useState(false)
   const [liveCount, setLiveCount]     = useState(0)
   const [activeFilters, setActiveFilters] = useState<string[]>([])
   const autoTimer = useRef<ReturnType<typeof setTimeout>>()
@@ -425,6 +565,13 @@ export default function App() {
           <span className="header-tagline mono">// live traffic inspector</span>
         </div>
         <div className="header-right">
+          <button
+            className="kl-header-btn mono"
+            onClick={() => setShowKeylog(v => !v)}
+            title="TLS key log — for Wireshark decryption"
+          >
+            🔑 KEY LOG
+          </button>
           <div className={`ws-status ${connected ? 'ws-live' : 'ws-dead'}`}>
             <span className={`ws-dot ${connected ? 'dot-live' : 'dot-dead'}`} />
             <span className="mono">{connected ? 'CONNECTED' : 'RECONNECTING'}</span>
@@ -580,7 +727,11 @@ export default function App() {
         <span className="help-item mono">👁 Passive: sees headers, no TLS content&nbsp;&nbsp;⚡ MITM: full decrypted payload</span>
         <span className="help-item mono">▶ ⏸ ■ Start / Pause / Stop live capture</span>
         <span className="help-item mono">↓ CSV exports current filtered view (up to 10k rows)</span>
+        <span className="help-item mono">🔑 KEY LOG → TLS session keys for Wireshark (demo client only — not your traffic)</span>
       </div>
+
+      {/* ── Keylog panel overlay ── */}
+      {showKeylog && <KeylogPanel onClose={() => setShowKeylog(false)} />}
     </div>
   )
 }

@@ -31,8 +31,16 @@ services:
       PORT: 8080
       TARGET_IPS: "192.168.1.100,10.0.0.50"
       NET_INTERFACE: "eth0"
-      SNIFF_ENABLED: "false"   # Set to "true" + uncomment cap_add for real pcap
-      SNIFF_MODE: "${SNIFF_MODE:-passive}"   # passive | mitm — injected by up.sh
+      SNIFF_ENABLED: "false"
+      SNIFF_MODE: "${SNIFF_MODE:-passive}"
+      # Path inside the container where the keylog file is written.
+      # Mounted from ./frontend/tmp on the host so the UI folder always stays in sync.
+      KEYLOG_PATH: "/app/keylog/sslkeylog.log"
+    volumes:
+      # Mount host ./frontend/tmp → container /app/keylog
+      # The demo TLS client writes here; the backend API serves it;
+      # the host folder is what the UI "open folder" button points to.
+      - ./frontend/tmp:/app/keylog
     ports:
       - "8080:8080"
     depends_on:

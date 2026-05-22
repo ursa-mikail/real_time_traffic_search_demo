@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -18,22 +21,37 @@ import (
 )
 
 func main() {
-	dsn        := getEnv("DATABASE_URL", "postgres://netsniff:netsniff@localhost:5432/netsniff?sslmode=disable")
-	port       := getEnv("PORT", "8080")
-	targetIPs  := strings.Split(getEnv("TARGET_IPS", "192.168.1.100,10.0.0.50"), ",")
-	netIface   := getEnv("NET_INTERFACE", "")
+	dsn          := getEnv("DATABASE_URL", "postgres://netsniff:netsniff@localhost:5432/netsniff?sslmode=disable")
+	port         := getEnv("PORT", "8080")
+	targetIPs    := strings.Split(getEnv("TARGET_IPS", "192.168.1.100,10.0.0.50"), ",")
+	netIface     := getEnv("NET_INTERFACE", "")
 	sniffEnabled := getEnv("SNIFF_ENABLED", "false") == "true"
-	sniffMode  := getEnv("SNIFF_MODE", "passive") // "passive" | "mitm"
+	sniffMode    := getEnv("SNIFF_MODE", "passive")
+	keylogPath   := getEnv("KEYLOG_PATH", "/app/keylog/sslkeylog.log")
 
 	if sniffMode != "passive" && sniffMode != "mitm" {
 		log.Printf("WARNING: unknown SNIFF_MODE=%q, defaulting to 'passive'", sniffMode)
 		sniffMode = "passive"
 	}
-	log.Printf("NetSniff starting — sniff_mode=%s", sniffMode)
+	log.Printf("NetSniff starting — sniff_mode=%s  keylog=%s", sniffMode, keylogPath)
 
-	// Wait for Postgres
+	// ── Open the NSS key log file ────────────────────────────────────────────
+	// Ensure the directory exists (the volume mount creates it, but be safe).
+	if err := os.MkdirAll(keylogDirOf(keylogPath), 0755); err != nil {
+		log.Printf("WARNING: could not create keylog dir: %v", err)
+	}
+	keylogFile, err := os.OpenFile(keylogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0640)
+	if err != nil {
+		log.Printf("WARNING: could not open keylog file %s: %v — keylogging disabled", keylogPath, err)
+		keylogFile = nil
+	} else {
+		// Write a fresh-session marker so analysts can identify session boundaries
+		fmt.Fprintf(keylogFile, "\n# --- NetSniff session started %s ---\n", time.Now().UTC().Format(time.RFC3339))
+		log.Printf("TLS key log: writing to %s", keylogPath)
+	}
+
+	// ── Wait for Postgres ─────────────────────────────────────────────────────
 	var database *db.DB
-	var err error
 	for i := 0; i < 20; i++ {
 		database, err = db.New(dsn)
 		if err == nil {
@@ -50,33 +68,28 @@ func main() {
 	hub := handlers.NewHub()
 	h   := handlers.New(database, hub)
 
-	// stamp is a closure that tags every capture with the current sniff mode
-	stamp := func(c *models.TrafficCapture) {
-		c.SniffMode = sniffMode
-	}
+	stamp := func(c *models.TrafficCapture) { c.SniffMode = sniffMode }
 
 	if sniffEnabled {
 		svcMap := make(map[string]int)
-		if svcs, err := database.GetServices(context.Background()); err == nil {
+		if svcs, _ := database.GetServices(context.Background()); svcs != nil {
 			for _, s := range svcs {
 				svcMap[s.IPAddress] = s.ID
 			}
 		}
-		sniffer := sniff.New(sniff.Config{
-			Interface: netIface,
-			TargetIPs: targetIPs,
-		}, func(capture *models.TrafficCapture) {
-			stamp(capture)
-			ctx := context.Background()
-			if err := database.InsertCapture(ctx, capture); err != nil {
-				log.Printf("InsertCapture error: %v", err)
-				return
-			}
-			hub.Broadcast(capture)
-			if stats, err := database.GetStats(ctx); err == nil {
-				hub.BroadcastStats(stats)
-			}
-		})
+		sniffer := sniff.New(sniff.Config{Interface: netIface, TargetIPs: targetIPs},
+			func(capture *models.TrafficCapture) {
+				stamp(capture)
+				ctx := context.Background()
+				if err := database.InsertCapture(ctx, capture); err != nil {
+					log.Printf("InsertCapture error: %v", err)
+					return
+				}
+				hub.Broadcast(capture)
+				if stats, err := database.GetStats(ctx); err == nil {
+					hub.BroadcastStats(stats)
+				}
+			})
 		sniffer.SetServiceMap(svcMap)
 		go func() {
 			if err := sniffer.Start(context.Background()); err != nil {
@@ -84,33 +97,42 @@ func main() {
 			}
 		}()
 	} else {
-		log.Println("Sniffer disabled (SNIFF_ENABLED=false). Using simulated demo data.")
+		log.Println("Sniffer disabled — using simulated demo data.")
 		go simulateLivePackets(database, hub, targetIPs, stamp)
 	}
 
+	// ── Demo TLS client: makes real outbound HTTPS requests ──────────────────
+	// This is what generates entries in the keylog file. It is NOT capturing
+	// user input — it is a synthetic client making test requests so developers
+	// have real TLS session keys to load into Wireshark.
+	if keylogFile != nil {
+		go runDemoTLSClient(keylogFile)
+	}
+
+	// ── Echo routes ───────────────────────────────────────────────────────────
 	e := echo.New()
 	e.HideBanner = true
 	e.Use(middleware.Logger())
 	e.Use(middleware.Recover())
-
-	corsHandler := cors.New(cors.Options{
+	e.Use(echo.WrapMiddleware(cors.New(cors.Options{
 		AllowedOrigins:   []string{"*"},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:   []string{"*"},
 		AllowCredentials: true,
-	})
-	e.Use(echo.WrapMiddleware(corsHandler.Handler))
+	}).Handler))
 
-	// Routes
 	api := e.Group("/api")
-	api.GET("/captures",    h.ListCaptures)
+	api.GET("/captures",     h.ListCaptures)
 	api.GET("/autocomplete", h.Autocomplete)
-	api.GET("/stats",       h.GetStats)
-	api.GET("/services",    h.GetServices)
-	api.GET("/protocols",   h.GetProtocols)
-	e.GET("/ws",            h.WebSocket)
+	api.GET("/stats",        h.GetStats)
+	api.GET("/services",     h.GetServices)
+	api.GET("/protocols",    h.GetProtocols)
 
-	// Health (used by up.sh readiness check)
+	// Keylog endpoints
+	api.GET("/keylog/info",     keylogInfoHandler(keylogPath))
+	api.GET("/keylog/download", keylogDownloadHandler(keylogPath))
+
+	e.GET("/ws", h.WebSocket)
 	e.GET("/health", func(c echo.Context) error {
 		return c.JSON(200, map[string]string{"status": "ok", "sniff_mode": sniffMode})
 	})
@@ -119,33 +141,121 @@ func main() {
 	e.Logger.Fatal(e.Start(":" + port))
 }
 
+// ── Keylog API handlers ───────────────────────────────────────────────────────
+
+// GET /api/keylog/info — returns file metadata so the UI can show status
+func keylogInfoHandler(path string) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		info, err := os.Stat(path)
+		if err != nil {
+			return c.JSON(200, map[string]interface{}{
+				"exists":      false,
+				"path":        path,
+				"host_path":   "./frontend/tmp/sslkeylog.log",
+				"size_bytes":  0,
+				"line_count":  0,
+				"modified_at": nil,
+			})
+		}
+		// Count lines quickly
+		f, _ := os.Open(path)
+		lines := 0
+		if f != nil {
+			buf := make([]byte, 32*1024)
+			for {
+				n, err := f.Read(buf)
+				for _, b := range buf[:n] {
+					if b == '\n' {
+						lines++
+					}
+				}
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					break
+				}
+			}
+			f.Close()
+		}
+		return c.JSON(200, map[string]interface{}{
+			"exists":      true,
+			"path":        path,
+			"host_path":   "./frontend/tmp/sslkeylog.log",
+			"size_bytes":  info.Size(),
+			"line_count":  lines,
+			"modified_at": info.ModTime().UTC().Format(time.RFC3339),
+		})
+	}
+}
+
+// GET /api/keylog/download — serves the file as an attachment
+func keylogDownloadHandler(path string) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		_, err := os.Stat(path)
+		if err != nil {
+			return c.JSON(404, map[string]string{"error": "keylog file not found"})
+		}
+		return c.Attachment(path, "sslkeylog.log")
+	}
+}
+
+// ── Demo TLS client ───────────────────────────────────────────────────────────
+// Periodically makes real HTTPS requests to public endpoints so that
+// genuine TLS pre-master secrets are written to the keylog file.
+// This lets developers practise loading the keylog into Wireshark against
+// real captured traffic — no user input is involved.
+func runDemoTLSClient(keylogWriter io.Writer) {
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			KeyLogWriter: keylogWriter, // <-- writes CLIENT_RANDOM lines to the file
+		},
+	}
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+
+	// Benign public endpoints — only used to generate key material
+	targets := []string{
+		"https://httpbin.org/get",
+		"https://api.github.com/zen",
+		"https://jsonplaceholder.typicode.com/todos/1",
+	}
+
+	log.Println("[keylog] Demo TLS client started — writing session keys to keylog file")
+	i := 0
+	for {
+		// Space out requests: one every 30–90 s
+		delay := time.Duration(30+i%60) * time.Second
+		time.Sleep(delay)
+
+		url := targets[i%len(targets)]
+		resp, err := client.Get(url)
+		if err != nil {
+			log.Printf("[keylog] demo request to %s failed: %v", url, err)
+		} else {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			log.Printf("[keylog] demo TLS request to %s — session keys logged", url)
+		}
+		i++
+	}
+}
+
+// ── Simulator ─────────────────────────────────────────────────────────────────
+
 func simulateLivePackets(database *db.DB, hub *handlers.Hub, targetIPs []string, stamp func(*models.TrafficCapture)) {
-	protocols := []struct {
-		name string
-		enc  bool
-		port int
-	}{
-		{"HTTP", false, 8080},
-		{"HTTPS", true, 443},
-		{"gRPC", true, 50051},
-		{"DNS", false, 53},
-		{"TCP", false, 9000},
+	protocols := []struct{ name string; enc bool; port int }{
+		{"HTTP", false, 8080}, {"HTTPS", true, 443}, {"gRPC", true, 50051},
+		{"DNS", false, 53}, {"TCP", false, 9000},
 	}
 	flags   := []string{"SYN", "ACK", "SYNACK", "PSH", "FINACK"}
 	tagSets := [][]string{
-		{"health-check", "prod"},
-		{"auth", "staging"},
-		{"api-call", "prod"},
-		{"db-query", "dev"},
-		{"error", "prod"},
-		{"cache-hit", "staging"},
+		{"health-check", "prod"}, {"auth", "staging"}, {"api-call", "prod"},
+		{"db-query", "dev"}, {"error", "prod"}, {"cache-hit", "staging"},
 	}
 
-	srcIP := "192.168.1.100"
-	dstIP := "10.0.0.50"
+	srcIP, dstIP := "192.168.1.100", "10.0.0.50"
 	if len(targetIPs) >= 2 {
-		srcIP = targetIPs[0]
-		dstIP = targetIPs[1]
+		srcIP, dstIP = targetIPs[0], targetIPs[1]
 	}
 
 	i := 0
@@ -161,7 +271,7 @@ func simulateLivePackets(database *db.DB, hub *handlers.Hub, targetIPs []string,
 			srcPort, dstPort = p.port, 49000+(i%1000)
 		}
 
-		tags := tagSets[i%len(tagSets)]
+		tags := append([]string{}, tagSets[i%len(tagSets)]...)
 		if p.enc {
 			tags = append(tags, "encrypted")
 		} else {
@@ -170,34 +280,22 @@ func simulateLivePackets(database *db.DB, hub *handlers.Hub, targetIPs []string,
 
 		var payload string
 		if !p.enc {
-			payload = "GET /api/v1/data HTTP/1.1\r\nHost: service-b\r\nX-Request-ID: " + fmt.Sprintf("%d", i)
+			payload = fmt.Sprintf("GET /api/v1/data HTTP/1.1\r\nHost: service-b\r\nX-Request-ID: %d", i)
 		}
 
-		one := 1
-		two := 2
+		one, two := 1, 2
 		c := &models.TrafficCapture{
-			SrcIP:          src,
-			DstIP:          dst,
-			SrcPort:        srcPort,
-			DstPort:        dstPort,
-			SrcServiceID:   &one,
-			DstServiceID:   &two,
-			Protocol:       "TCP",
-			AppProtocol:    p.name,
-			Encrypted:      p.enc,
-			PayloadPreview: payload,
-			PayloadSize:    int64(512 + i*37%8192),
-			TCPFlags:       flags[i%len(flags)],
-			Tags:           tags,
-			Direction:      dir,
-			CapturedAt:     time.Now(),
+			SrcIP: src, DstIP: dst, SrcPort: srcPort, DstPort: dstPort,
+			SrcServiceID: &one, DstServiceID: &two,
+			Protocol: "TCP", AppProtocol: p.name, Encrypted: p.enc,
+			PayloadPreview: payload, PayloadSize: int64(512 + i*37%8192),
+			TCPFlags: flags[i%len(flags)], Tags: tags, Direction: dir,
+			CapturedAt: time.Now(),
 		}
 		if dir == "B_TO_A" {
-			c.SrcServiceID = &two
-			c.DstServiceID = &one
+			c.SrcServiceID, c.DstServiceID = &two, &one
 		}
-
-		stamp(c) // tag with passive|mitm
+		stamp(c)
 
 		ctx := context.Background()
 		if err := database.InsertCapture(ctx, c); err != nil {
@@ -210,6 +308,14 @@ func simulateLivePackets(database *db.DB, hub *handlers.Hub, targetIPs []string,
 		}
 		i++
 	}
+}
+
+func keylogDirOf(path string) string {
+	idx := strings.LastIndex(path, "/")
+	if idx < 0 {
+		return "."
+	}
+	return path[:idx]
 }
 
 func getEnv(key, fallback string) string {

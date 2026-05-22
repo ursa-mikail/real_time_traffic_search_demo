@@ -14,6 +14,7 @@ export interface TrafficCapture {
   tcp_flags: string
   tags: string[]
   direction: string
+  sniff_mode: string
   captured_at: string
 }
 
@@ -46,9 +47,19 @@ export interface SearchParams {
   protocol?: string
   encrypted?: string
   direction?: string
+  sniff_mode?: string
   tags?: string[]
   limit?: number
   offset?: number
+}
+
+export interface KeylogInfo {
+  exists: boolean
+  path: string
+  host_path: string
+  size_bytes: number
+  line_count: number
+  modified_at: string | null
 }
 
 export type WSMessage =
